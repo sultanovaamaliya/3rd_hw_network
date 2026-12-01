@@ -8,8 +8,19 @@ import os
 import sys
 import ipaddress
 import concurrent.futures
+from selectors import DefaultSelector, EVENT_READ
 
 from scapy.all import IP, TCP, ICMP, sr1, send
+from scapy.all import conf
+from scapy.layers.inet import IP, TCP, ICMP
+
+# Отключаем отладочный вывод Scapy
+conf.verb = 0
+
+SYN_ACK = 0x12
+RST_FLAG = 0x04
+MASK32 = 0xFFFFFFFF
+MSS = 1460
 
 def make_dns_query():
     transaction_id = random.getrandbits(16)
@@ -85,109 +96,232 @@ def guess_tcp_protocol(ip, port, timeout): #распознает HTTP DNS ECHO �
     return None
 
 
-def scan_TCP(ip, port, timeout=2, do_guess=False):
-    source_port = random.randrange(49152, 65536)
-    source_seq = random.getrandbits(32)
+def scan_TCP(ip, ports, timeout=2.0, window=100, do_guess=False):
+    source_port = random.randint(40000, 60000)
+    sock = conf.L3socket()
+    sel = DefaultSelector()
+    sel.register(sock.fileno(), EVENT_READ)
 
-    ip_packet = IP(dst=ip)
-    tcp_packet = TCP(sport=source_port, dport=port, flags="S", seq=source_seq, )
-    syn_packet = ip_packet / tcp_packet
+    pending = {}
+    results = {}
 
-    start = time.monotonic()
+    def del_old_port(now):
+        while pending:
+            port = next(iter(pending))
+            send_time, _ = pending[port]
+            if now - send_time < timeout:
+                break
+            del pending[port]
+            if port not in results:
+                results[port] = ("фильтрация", timeout * 1000, None, None)
+
+
+    def handle_packet(packet):
+        ip_layer = packet.getlayer(IP)
+        tcp_layer = packet.getlayer(TCP)
+
+        if packet.haslayer(ICMP):
+            icmp_ip = packet.getlayer(IP)
+            if icmp_ip and icmp_ip.src == ip:
+                pass
+
+        if not ip_layer or not tcp_layer:
+            return
+
+        if ip_layer.src != ip or tcp_layer.dport != source_port:
+            return
+
+        port = tcp_layer.sport
+        if port not in pending:
+            return
+
+        send_time, seq = pending[port]
+
+        if tcp_layer.ack != ((seq + 1) & MASK32):
+            return
+
+        flags = int(tcp_layer.flags)
+        d_t_ms = (time.monotonic() - send_time) * 1000
+
+        if (flags & SYN_ACK) == SYN_ACK:
+            error_rst = None
+            try:
+                rst_packet = IP(dst=ip) / TCP(
+                    sport=source_port, dport=port, flags="R", seq=tcp_layer.ack
+                )
+                sock.send(rst_packet)
+            except Exception as e:
+                error_rst = f"open, но не удалось отправить RST: {e}"
+
+            app_proto = guess_tcp_protocol(ip, port, timeout) if do_guess else None
+
+            results[port] = ("open", d_t_ms, app_proto, error_rst)
+            del pending[port]
+
+        elif flags & RST_FLAG:
+            results[port] = ("closed", d_t_ms, None, None)
+            del pending[port]
+
+    def poll():
+        now = time.monotonic()
+        del_old_port(now)
+        if not pending:
+            return
+
+        oldest_time = next(iter(pending.values()))[0]
+        wait_time = max(0.0, oldest_time + timeout - now)
+
+        if sel.select(wait_time):
+            try:
+                packet = sock.recv()
+                if packet is not None:
+                    handle_packet(packet)
+            except Exception:
+                pass
+
+        del_old_port(time.monotonic())
 
     try:
-        response = sr1(syn_packet, timeout=timeout, verbose=0)
-    except Exception as e:
-        return "error", None, None, str(e)
+        for port in ports:
+            while len(pending) >= window:
+                poll()
 
-    d_t_ms = (time.monotonic() - start) * 1000
-    if response is None:
-        return "фильтрация/хз, потеряли", d_t_ms, None, None
-    if response.haslayer(ICMP):
-        return "фильтрация", d_t_ms, None, None
+            seq = random.getrandbits(32)
+            now = time.monotonic()
+            pending[port] = (now, seq)
 
-    tcp_rep = response.getlayer(TCP)
-    ip_rep = response.getlayer(IP)
-    if ip_rep.src != ip or tcp_rep is None or ip_rep is None:
-        return "unknown", d_t_ms, None, None
-    if tcp_rep.sport != port or tcp_rep.dport != source_port:
-        return "unknown", d_t_ms, None, None
+            syn_packet = IP(dst=ip) / TCP(
+                sport=source_port,
+                dport=port,
+                flags="S",
+                seq=seq,
+                options=[("MSS", MSS)],
+            )
 
-    flags = int(tcp_rep.flags)
-    if (flags & 0x12) == 0x12 and (tcp_rep.ack == ((source_seq + 1) & 0xFFFFFFFF)):
-        ip2_packet = IP(src=ip_rep.dst, dst=ip_rep.src)
-        tsp2_packet = TCP(sport=source_port, dport=port, flags="R", seq=tcp_rep.ack)
-        rst_packet = ip2_packet / tsp2_packet
+            try:
+                sock.send(syn_packet)
+            except Exception as e:
+                del pending[port]
+                results[port] = ("error", None, None, str(e))
+                continue
 
-        error = None
-        try:
-            send(rst_packet, verbose=0)
-        except Exception as e:
-            error = f"open, но не удалось отправить RST: {e}"
+        while pending:
+            poll()
 
-        app_protocol = (
-            guess_tcp_protocol(ip, port, timeout)
-            if do_guess
-            else None
-        )
-        return "open", d_t_ms, app_protocol, error
+    finally:
+        sel.close()
+        sock.close()
 
-    if flags & 0x04:
-        return "closed", d_t_ms, None, None
-    return "unknown", d_t_ms, None, None
+    return results
 
 
-def udp_exchange(ip, port, payload, timeout):
+def error_UDP(e):
+    if (
+        isinstance(e, ConnectionRefusedError)
+        or e.errno in (errno.ECONNREFUSED, errno.ECONNRESET)
+        or getattr(e, "winerror", None) == 10054
+    ):
+        return "closed", None
+    return "error", str(e)
+
+
+def scan_UDP(ip, ports, timeout=2.0, window=100, do_guess=False):
+    sel = DefaultSelector()
+    pending = {}
+    results = {}
+
+    def close_socket(port, status="unknown", protocol=None, error=None):
+        if port in pending:
+            s, _, _ = pending.pop(port)
+            try:
+                sel.unregister(s)
+            except Exception:
+                pass
+            s.close()
+            if port not in results:
+                results[port] = (status, None, protocol, error)
+
+    def del_old_port(now):
+        while pending:
+            port = next(iter(pending))
+            if now - pending[port][1] < timeout:
+                break
+            close_socket(port, status="unknown")
+
+    def poll():
+        now = time.monotonic()
+        del_old_port(now)
+        if not pending:
+            return
+
+        oldest = next(iter(pending.values()))[1]
+        wait_time = max(0.0, oldest + timeout - now)
+
+        for key, _ in sel.select(wait_time):
+            port = key.data
+            s, _, meta = pending[port]
+
+            try:
+                data = s.recv(4096)
+                protocol = None
+
+                if do_guess and meta:
+                    if meta.get("type") == "ECHO" and data == meta.get("token"):
+                        protocol = "ECHO"
+                    elif meta.get("type") == "DNS" and is_dns_response(data, meta.get("txid")):
+                        protocol = "DNS"
+
+                close_socket(port, status="open", protocol=protocol)
+
+            except OSError as e:
+                #обработка исключений из udp_exchange
+                err_state, err_desc = error_UDP(e)
+                if err_state == "closed":
+                    close_socket(port, status="closed")
+                else:
+                    close_socket(port, status="error", error=err_desc)
+
+        del_old_port(time.monotonic())
+
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
-            sock.connect((ip, port))
-            sock.send(payload)
-            data = sock.recv(4096)
-            return "response", data, None
+        for port in ports:
+            while len(pending) >= window:
+                poll()
 
-    except socket.timeout:
-        return "timeout", None, None
-    except OSError as e:
-        if (
-            isinstance(e, ConnectionRefusedError)
-            or e.errno in (errno.ECONNREFUSED, errno.ECONNRESET)
-            or getattr(e, "winerror", None) == 10054
-        ):
-            return "closed", None, None
-        return "error", None, str(e)
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setblocking(False)
 
+            meta = {}
+            if port == 53:
+                txid, payload = make_dns_query()
+                meta = {"type": "DNS", "txid": txid}
+            else:
+                token = b"portscan-echo-" + os.urandom(16)
+                payload = token
+                meta = {"type": "ECHO", "token": token}
 
-def scan_UDP(ip, port, timeout=2, do_guess=False):
-    echo_token = b"portscan-echo-" + os.urandom(16)
-    state, data, error = udp_exchange(ip, port, echo_token, timeout)
+            #udp_exchange
+            try:
+                s.connect((ip, port))
+                s.send(payload)
+            except OSError as e:
+                err_state, err_desc = error_UDP(e)
+                s.close()
+                results[port] = (err_state, None, None, err_desc)
+                continue
 
-    if state == "error":
-        return "error", None, None, error
-    if state == "closed":
-        return "closed", None, None, None
-    is_open = state == "response"
-    app_protocol = (
-        "ECHO"
-        if do_guess and data == echo_token
-        else None
-    )
+            sel.register(s, EVENT_READ, port)
+            pending[port] = (s, time.monotonic(), meta)
 
-    if do_guess and app_protocol is None:
-        transaction_id, query = make_dns_query()
-        dns_state, dns_data, dns_error = udp_exchange(ip, port, query, timeout)
+        while pending:
+            poll()
 
-        if dns_state == "response":
-            is_open = True
-            if is_dns_response(dns_data, transaction_id):
-                app_protocol = "DNS"
-        elif not is_open and dns_state == "closed":
-            return "closed", None, None, None
-        elif not is_open and dns_state == "error":
-            return "error", None, None, dns_error
-    if is_open:
-        return "open", None, app_protocol, None
-    return "unknown", None, None, None
+    finally:
+        for port in list(pending):
+            close_socket(port, status="unknown")
+        sel.close()
+
+    return results
 
 
 def parse_targets(target_specs):
@@ -251,20 +385,32 @@ def parse_targets(target_specs):
     return sorted(selected, key=lambda item: (protocol_order[item[0]], item[1]))
 
 
-def scan(ip, protocol, port, timeout, do_guess):
-    if protocol == "tcp":
-        state, d_t_ms, app_protocol, error = scan_TCP(ip, port, timeout, do_guess)
-    else:
-        state, d_t_ms, app_protocol, error = scan_UDP(ip, port, timeout, do_guess)
+def chunkify(lst, n):
+    """Делит список на n приблизительно равных частей."""
+    if not lst:
+        return []
+    n = min(n, len(lst))
+    k, m = divmod(len(lst), n)
+    return [lst[i * k + min(i, m):(i + 1) * k + min(i + 1, m)] for i in range(n)]
 
-    return (
-        protocol.upper(),
-        port,
-        state,
-        d_t_ms,
-        app_protocol,
-        error,
-    )
+
+def scan(ip, protocol, ports_chunk, timeout, do_guess):
+    if protocol == "tcp":
+        results = scan_TCP(ip, ports_chunk, timeout=timeout, window=100, do_guess=do_guess)
+    else:
+        results = scan_UDP(ip, ports_chunk, timeout=timeout, window=100, do_guess=do_guess)
+
+    fin_res = []
+    for port, (state, d_t_ms, app_protocol, error) in results.items():
+        fin_res.append(
+            (protocol.upper(),
+            port,
+            state,
+            d_t_ms,
+            app_protocol,
+            error)
+        )
+    return fin_res
 
 
 def main():
@@ -300,38 +446,46 @@ def main():
     open_ports = []
     errors = set()
 
+    tcp_ports = [port for proto, port in tasks if proto == "tcp"]
+    udp_ports = [port for proto, port in tasks if proto == "udp"]
+    tcp_chunks = chunkify(tcp_ports, args.num_threads)
+    udp_chunks = chunkify(udp_ports, args.num_threads)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_threads) as executor:
-        futures = [
-            executor.submit(
-                scan,
-                target_ip,
-                protocol,
-                port,
-                args.timeout,
-                args.guess)
-            for protocol, port in tasks
-        ]
+        futures = []
+
+        for chunk in tcp_chunks:
+            futures.append(
+                executor.submit(scan, target_ip, "tcp", chunk, args.timeout, args.guess)
+            )
+
+        for chunk in udp_chunks:
+            futures.append(
+                executor.submit(scan, target_ip, "udp", chunk, args.timeout, args.guess)
+            )
 
         for future in concurrent.futures.as_completed(futures):
             try:
-                result = future.result()
+                batch_results = future.result()
             except Exception as exc:
                 errors.add(str(exc))
                 continue
 
-            protocol, port, state, d_t_ms, app_protocol, error = result
-
-            if state == "open":
-                open_ports.append((protocol, port, d_t_ms, app_protocol))
-            if error:
-                errors.add(error)
+            for protocol, port, state, d_t_ms, app_protocol, error in batch_results:
+                if state == "open":
+                    open_ports.append((protocol, port, d_t_ms, app_protocol))
+                if error:
+                    errors.add(error)
 
     open_ports.sort(key=lambda item: (item[0] != "TCP", item[1]))
 
     for protocol, port, d_t_ms, app_protocol in open_ports:
         columns = [protocol, str(port)]
-        if args.verbose and protocol == "TCP":
-            columns.append(f"{d_t_ms:.2f}")
+        if args.verbose:
+            if protocol == "TCP" and d_t_ms is not None:
+                columns.append(f"{d_t_ms:.2f}")
+            else:
+                columns.append("-")
         if args.guess:
             columns.append(app_protocol or "-")
         print(" ".join(columns))
